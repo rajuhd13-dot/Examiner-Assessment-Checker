@@ -9,7 +9,7 @@ import {
   Search, Download, Plus, RefreshCw, 
   XCircle, CheckCircle2, FileSpreadsheet, X, LayoutGrid,
   MessageSquare, Send, Phone, TrendingUp, AlertTriangle, Users,
-  BookOpen, Sparkles, ChevronDown, ChevronUp, Info, Keyboard
+  BookOpen, Sparkles, ChevronDown, ChevronUp, Info, Keyboard, Copy
 } from 'lucide-react';
 
 /**
@@ -109,7 +109,7 @@ const ALL_COLS: ColDef[] = [
 ];
 
 // --- Backend Integration ---
-const DEFAULT_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbyesBP9GFM2tcfDdr_eBUGhUA-lLxF-9jSUHN4xpngdKyLb2vaeRJ9SbmxgiY5Zg-0-jg/exec';
+const DEFAULT_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzn33HXnlNFDfDn_SduppPVuLCmj5HfLc3ZbrghtTU8X-g4XaGdZ8nR41rRrN0EIvjdRg/exec';
 
 // High-capacity IndexedDB storage for database caching >5MB limit
 const IDB_DB_NAME = 'ExaminerDB';
@@ -259,6 +259,59 @@ const fetchWithFallback = async (targetUrl: string): Promise<Response> => {
 };
 
 const mapStructuredToExaminer = (structuredData: any): Examiner => {
+  // Handle flat Examiner object returned by deployed Apps Script (action=lookup)
+  if (structuredData && (structuredData.tpin !== undefined || structuredData.name !== undefined) && !structuredData.quick) {
+    const normSub = (v: any): SubjectStats => {
+      if (v && typeof v === 'object' && 'score' in v) {
+        return { score: String(v.score ?? ''), allowed: Boolean(v.allowed) };
+      }
+      return { score: String(v ?? ''), allowed: false };
+    };
+    const rawM = (v: any) => {
+      const s = String(v || '').trim().replace(/\.0$/, '');
+      return /^\d{10}$/.test(s) ? '0' + s : s;
+    };
+    const rmStr = String(structuredData.rm || '');
+    const rmNum = parseInt(rmStr.match(/\d+/)?.[0] || '0', 10);
+    const remObj = structuredData.remark || {};
+    return {
+      sl: String(structuredData.sl || ''),
+      name: String(structuredData.name || ''),
+      tpin: String(structuredData.tpin || ''),
+      inst: String(structuredData.inst || ''),
+      dept: String(structuredData.dept || ''),
+      batch: String(structuredData.batch || ''),
+      rm: rmStr,
+      mobile: rawM(structuredData.mobile),
+      alternate: rawM(structuredData.alternate),
+      nagad: rawM(structuredData.nagad),
+      campus: String(structuredData.campus || ''),
+      training: String(structuredData.training || ''),
+      trainingDate: String(structuredData.trainingDate || structuredData.trainDate || ''),
+      remarkedBy: String(structuredData.remarkedBy || ''),
+      hscGpa: String(structuredData.hscGpa || ''),
+      homeDistrict: String(structuredData.homeDistrict || ''),
+      email: String(structuredData.email || ''),
+      hscBoard: String(structuredData.hscBoard || ''),
+      subjectsChoice: String(structuredData.subjectsChoice || ''),
+      runningProgram: String(structuredData.runningProgram || ''),
+      english: normSub(structuredData.english),
+      bangla: normSub(structuredData.bangla),
+      physics: normSub(structuredData.physics),
+      chemistry: normSub(structuredData.chemistry),
+      math: normSub(structuredData.math),
+      biology: normSub(structuredData.biology),
+      ict: normSub(structuredData.ict),
+      remark: {
+        count: remObj.count ?? rmNum,
+        show: Boolean(remObj.show || rmNum >= 4),
+        body: String(remObj.body || ''),
+        byLine: String(remObj.byLine || structuredData.remarkedBy || ''),
+        dateLine: String(remObj.dateLine || '')
+      }
+    };
+  }
+
   const quick = structuredData.quick || {};
   const personal = structuredData.personal || {};
   const remark = structuredData.remark || { count: 0, show: false, body: '', byLine: '', dateLine: '' };
@@ -315,7 +368,7 @@ const mapStructuredToExaminer = (structuredData: any): Examiner => {
   };
 };
 
-const lookupExaminer = async (query: string): Promise<{ success: boolean; found: boolean; data?: Examiner; error?: string }> => {
+const lookupExaminer = async (query: string): Promise<{ success: boolean; found: boolean; data?: Examiner; rawRow?: any[]; error?: string }> => {
   const scriptBaseUrl = getScriptUrl();
   
   // If running inside Google Apps Script directly
@@ -323,7 +376,7 @@ const lookupExaminer = async (query: string): Promise<{ success: boolean; found:
     return new Promise((resolve) => {
       google.script.run
         .withSuccessHandler((res: any) => {
-          if (res && res.ok && res.data) {
+          if (res && (res.ok || res.success) && res.data) {
             resolve({ success: true, found: true, data: mapStructuredToExaminer(res.data) });
           } else {
             resolve({ success: false, found: false, error: res?.message || "Not found" });
@@ -334,10 +387,23 @@ const lookupExaminer = async (query: string): Promise<{ success: boolean; found:
     });
   }
 
+  // Try fast local Express server cache lookup first (/api/lookup)
+  try {
+    const localRes = await fetch(`/api/lookup?query=${encodeURIComponent(query)}&_t=${Date.now()}`);
+    if (localRes.ok) {
+      const localJson = await localRes.json();
+      if (localJson && localJson.success && localJson.found && Array.isArray(localJson.rawRow)) {
+        return { success: true, found: true, rawRow: localJson.rawRow };
+      }
+    }
+  } catch {
+    // Server lookup unavailable, fall through to remote Apps Script
+  }
+
   // If running externally (React Dev Server or API call)
   try {
     const separator = scriptBaseUrl.includes('?') ? '&' : '?';
-    const url = `${scriptBaseUrl}${separator}q=${encodeURIComponent(query)}&_t=${Date.now()}`;
+    const url = `${scriptBaseUrl}${separator}action=lookup&query=${encodeURIComponent(query)}&q=${encodeURIComponent(query)}&_t=${Date.now()}`;
     const response = await fetchWithFallback(url);
 
     if (!response.ok) {
@@ -345,13 +411,13 @@ const lookupExaminer = async (query: string): Promise<{ success: boolean; found:
     }
 
     const result = await response.json();
-    if (result && result.ok && result.data) {
+    if (result && (result.ok || result.success) && result.found !== false && result.data) {
       return { success: true, found: true, data: mapStructuredToExaminer(result.data) };
     } else {
-      return { success: false, found: false, error: result.message || "Examiner not found" };
+      return { success: false, found: false, error: result?.message || result?.error || "Examiner not found" };
     }
   } catch (error: any) {
-    console.error("API Fetch Error:", error);
+    console.warn("API Fetch Notice:", error?.message || String(error));
     let errorMessage = error.message || "Failed to connect to API";
     
     if (errorMessage === "Failed to fetch" || error.name === "TypeError") {
@@ -394,6 +460,10 @@ export default function App() {
       return cached ? JSON.parse(cached) : [];
     } catch { return []; }
   });
+  const localDataRef = React.useRef<any[][]>(localData);
+  useEffect(() => {
+    localDataRef.current = localData;
+  }, [localData]);
   const [thresholds, setThresholds] = useState(() => {
     try {
       const cached = localStorage.getItem('examiner_thresholds');
@@ -412,23 +482,20 @@ export default function App() {
     return Number(localStorage.getItem('examiner_last_sync') || 0);
   });
 
-  // Helper to normalize strings for search (Adopted from user snippet)
-  const norm = (v: any) => {
-    let s = String(v || '').trim();
-    if (!s) return '';
-    // If it looks like a phone number, normalize phone formatting
-    if (/^[\d+]+$/.test(s.replace(/[-\s]/g, '')) && s.length >= 10) {
-      let d = s.replace(/\D/g, '');
-      if (d) {
-        if (d.length >= 12 && d.slice(0, 3) === '880') return d;
-        if (d[0] === '0' && d.length === 11) return '88' + d;
-        if (d[0] === '1' && d.length === 10) return '880' + d;
-        return d;
-      }
-    }
-    // For T-Pins or other text, just uppercase and trim
-    return s.toUpperCase();
+  const normTpin = (v: any) => String(v ?? '').trim().replace(/\.0$/, '').toUpperCase();
+
+  const normPhone = (v: any) => {
+    const s = String(v ?? '').trim().replace(/\.0$/, '');
+    if (!s || /[a-zA-Z]/.test(s)) return '';
+    let digits = s.replace(/\D/g, '');
+    if (digits.length < 9) return '';
+    if (digits.startsWith('88') && digits.length >= 12) digits = digits.slice(2);
+    digits = digits.replace(/^0+/, '');
+    return digits.length >= 9 ? digits : '';
   };
+
+  const isValidExaminerRow = (r: any[]) =>
+    Array.isArray(r) && Boolean(String(r[1] ?? '').trim() || String(r[9] ?? '').trim() || String(r[0] ?? '').trim());
 
   const padMobile = (v: any) => {
     const s = String(v || '').trim().replace(/\.0$/, '');
@@ -448,6 +515,123 @@ export default function App() {
       score: raw,
       allowed: isAllowed
     };
+  };
+
+  const mapRawRowToExaminer = (r: any[]): Examiner => {
+    const curThresholds = thresholds || THRESHOLDS;
+    const extractNum = (v: any) => {
+      const m = String(v || '').match(/\d+/);
+      return m ? Number(m[0]) : 0;
+    };
+    const parseRemark = (raw: string, rmNum: number) => {
+      const show = (rmNum >= 4) || (raw.length > 0 && rmNum > 0);
+      if (!show || !raw) return { count: rmNum, show: false, body: '', byLine: '', dateLine: '' };
+      return { count: rmNum, show: true, body: raw, byLine: '', dateLine: '' };
+    };
+
+    return {
+      sl: String(r[0] || '').trim(),
+      name: String(r[1] || '').trim(),
+      tpin: String(r[3] || '').trim(),
+      inst: String(r[4] || '').trim(),
+      dept: String(r[5] || '').trim(),
+      batch: String(r[6] || '').trim(),
+      rm: String(r[7] || '').trim(),
+      mobile: padMobile(r[9]),
+      alternate: padMobile(r[10]),
+      nagad: padMobile(r[11]),
+      hscGpa: String(r[31] || '').trim(),
+      homeDistrict: String(r[60] || '').trim(),
+      email: String(r[22] || '').trim(),
+      hscBoard: String(r[30] || '').trim(),
+      subjectsChoice: [r[34], r[35], r[36], r[37], r[38]].filter(Boolean).join(', '),
+      runningProgram: String(r[16] || '').trim(),
+      english: parseScore(r[61], curThresholds.english || THRESHOLDS.english),
+      bangla: parseScore(r[64], curThresholds.bangla || THRESHOLDS.bangla),
+      physics: parseScore(r[67], curThresholds.physics || THRESHOLDS.physics),
+      chemistry: parseScore(r[70], curThresholds.chemistry || THRESHOLDS.chemistry),
+      math: parseScore(r[73], curThresholds.math || THRESHOLDS.math),
+      biology: parseScore(r[76], curThresholds.biology || THRESHOLDS.biology),
+      ict: parseScore(r[79], curThresholds.ict || THRESHOLDS.ict),
+      training: String(r[82] || '').trim(),
+      trainingDate: String(r[83] || '').trim(),
+      campus: String(r[88] || '').trim(),
+      remarkedBy: String(r[8] || '').trim(),
+      remark: parseRemark(String(r[92] || ''), extractNum(r[7]))
+    };
+  };
+
+  // O(1) instant lookup indices rebuilt whenever localData updates
+  const searchIndex = React.useMemo(() => {
+    const byTpin = new Map<string, any[]>();
+    const byMob = new Map<string, any[]>();
+    const byAlt = new Map<string, any[]>();
+    const byNagad = new Map<string, any[]>();
+
+    for (let i = 0; i < localData.length; i++) {
+      const r = localData[i];
+      if (!isValidExaminerRow(r)) continue;
+
+      const tp = normTpin(r[3]);
+      if (tp && !byTpin.has(tp)) byTpin.set(tp, r);
+
+      const m1 = normPhone(r[9]);
+      if (m1 && !byMob.has(m1)) byMob.set(m1, r);
+
+      const altStr = String(r[10] ?? '');
+      if (altStr) {
+        for (const part of altStr.split(/[,/;\n]+/)) {
+          const m2 = normPhone(part);
+          if (m2 && !byAlt.has(m2)) byAlt.set(m2, r);
+        }
+      }
+
+      const nagStr = String(r[11] ?? '');
+      if (nagStr) {
+        for (const part of nagStr.split(/[,/;\n]+/)) {
+          const m3 = normPhone(part);
+          if (m3 && !byNagad.has(m3)) byNagad.set(m3, r);
+        }
+      }
+    }
+
+    return { byTpin, byMob, byAlt, byNagad };
+  }, [localData]);
+
+  const searchIndexRef = React.useRef(searchIndex);
+  useEffect(() => {
+    searchIndexRef.current = searchIndex;
+  }, [searchIndex]);
+
+  const findRowByQuery = (query: string): any[] | null => {
+    const trimmed = query.trim();
+    if (!trimmed) return null;
+
+    const idx = searchIndexRef.current;
+    const qTpin = normTpin(trimmed);
+    const qPhone = normPhone(trimmed);
+
+    // Strict priority: 1. T-Pin -> 2. Mobile 1 -> 3. Alternate -> 4. Nagad
+    if (qTpin && idx.byTpin.has(qTpin)) return idx.byTpin.get(qTpin)!;
+    if (qPhone) {
+      if (idx.byMob.has(qPhone)) return idx.byMob.get(qPhone)!;
+      if (idx.byAlt.has(qPhone)) return idx.byAlt.get(qPhone)!;
+      if (idx.byNagad.has(qPhone)) return idx.byNagad.get(qPhone)!;
+    }
+
+    // Name fallback only when query contains letters (never collide numeric T-Pins/Mobiles)
+    if (/[a-zA-Z]/.test(trimmed)) {
+      const qUpper = trimmed.toUpperCase();
+      const dataset = localDataRef.current.length > 0 ? localDataRef.current : localData;
+      const exactName = dataset.find(r => isValidExaminerRow(r) && String(r[1] || '').trim().toUpperCase() === qUpper);
+      if (exactName) return exactName;
+      if (qUpper.length >= 3) {
+        const partialName = dataset.find(r => isValidExaminerRow(r) && String(r[1] || '').trim().toUpperCase().includes(qUpper));
+        if (partialName) return partialName;
+      }
+    }
+
+    return null;
   };
 
   const [visibleCols, setVisibleCols] = useState<Record<string, boolean>>(() => {
@@ -472,6 +656,10 @@ export default function App() {
   const [isShortcutsModalOpen, setIsShortcutsModalOpen] = useState(false);
   const [selectedBatchForExplorer, setSelectedBatchForExplorer] = useState<string | null>(null);
   const [batchSearchQuery, setBatchSearchQuery] = useState('');
+  const [isCopyModalOpen, setIsCopyModalOpen] = useState(false);
+  const [exportOrgs, setExportOrgs] = useState({ UDVASH: false, UNMESH: false, 'ONLINE CARE': false });
+  const [exportActivity, setExportActivity] = useState(false);
+  const [exportSubjects, setExportSubjects] = useState({ english: false, bangla: false, physics: false, chemistry: false, math: false, biology: false, ict: false });
 
   // Bento Dashboard Stats Summary
   const statsSummary = React.useMemo(() => {
@@ -659,21 +847,24 @@ export default function App() {
     setGlobalSearch(val);
     if (val.trim().length >= 2 && localData.length > 0) {
       const q = val.toLowerCase().trim();
+      const qDigits = q.replace(/\D/g, '').replace(/^88/, '').replace(/^0+/, '');
       const matches: typeof globalSuggestions = [];
       for (let i = 0; i < localData.length; i++) {
         const row = localData[i];
+        if (!isValidExaminerRow(row)) continue;
         const name = String(row[1] || '').trim();
         const tpin = String(row[3] || '').trim();
-        const mobile = String(row[9] || '').trim().replace(/\.0$/, '');
-        const altMobile = String(row[10] || '').trim().replace(/\.0$/, '');
+        const mobile = padMobile(row[9]);
+        const altMobile = padMobile(row[10]);
         
         if (
           name.toLowerCase().includes(q) ||
           tpin.toLowerCase().includes(q) ||
           mobile.includes(q) ||
-          altMobile.includes(q)
+          altMobile.includes(q) ||
+          (qDigits.length >= 4 && (String(row[9] || '').includes(qDigits) || String(row[10] || '').includes(qDigits)))
         ) {
-          matches.push({ name, tpin, mobile: padMobile(row[9]), raw: row });
+          matches.push({ name, tpin, mobile, raw: row });
           if (matches.length >= 8) break;
         }
       }
@@ -741,8 +932,11 @@ export default function App() {
   const checkConnection = async (targetUrl?: string, forceManual?: boolean, isSilent?: boolean) => {
     const scriptBaseUrl = targetUrl || getScriptUrl();
     
-    // Check if cache exists in localStorage, IndexedDB or in memory
-    const hasCache = !!localStorage.getItem('examiner_db_stats') || (localData && localData.length > 0);
+    // Check if cache exists in localStorage, IndexedDB ref, or in memory
+    const hasCache =
+      !!localStorage.getItem('examiner_db_stats') ||
+      (localDataRef.current && localDataRef.current.length > 0) ||
+      (localData && localData.length > 0);
     const isActuallySilent = isSilent && hasCache;
 
     // FAST CONNECT: If we have cached data, we are "connected" instantly (0-1 seconds)
@@ -759,30 +953,26 @@ export default function App() {
     
     try {
       const separator = scriptBaseUrl.includes('?') ? '&' : '?';
-      
-      // Step 1: Try action=sync first (modern server sync)
-      const syncUrl = `${scriptBaseUrl}${separator}action=sync&_t=${Date.now()}`;
       let data: any = null;
       let syncAttemptSuccess = false;
 
+      // Step 0: Try local server fast-cache sync endpoint (/api/sync) first
       try {
-        const res = await fetchWithFallback(syncUrl);
-        
-        if (res.ok) {
-          const tempJson = await res.json();
-          const isTempSuccess = tempJson && (tempJson.success || tempJson.ok);
-          if (isTempSuccess) {
-            data = tempJson;
+        const fastSyncRes = await fetch(
+          `/api/sync?url=${encodeURIComponent(scriptBaseUrl)}${forceManual ? '&force=1' : ''}&_t=${Date.now()}`
+        );
+        if (fastSyncRes.ok) {
+          const fastJson = await fastSyncRes.json();
+          if (fastJson && (fastJson.success || fastJson.ok) && (fastJson.rows || fastJson.data || fastJson.rowCount)) {
+            data = fastJson;
             syncAttemptSuccess = true;
-          } else {
-            console.warn("action=sync returned inactive or error response:", tempJson);
           }
         }
-      } catch (errSync) {
-        console.warn("action=sync fetch failed, falling back to legacy...", errSync);
+      } catch {
+        // Ignore and fall through to proxy/direct
       }
 
-      // Step 2: Fallback to action=filterOptions if action=sync was not successful or failed
+      // Step 1: Fallback to action=filterOptions (primary action supported by deployed Apps Script)
       if (!syncAttemptSuccess || !data) {
         try {
           const fallbackUrl = `${scriptBaseUrl}${separator}action=filterOptions&_t=${Date.now()}`;
@@ -793,10 +983,30 @@ export default function App() {
             const isFallbackSuccess = fallbackJson && (fallbackJson.success || fallbackJson.ok);
             if (isFallbackSuccess) {
               data = fallbackJson;
+              syncAttemptSuccess = true;
             }
           }
         } catch (errFallback) {
-          console.warn("action=filterOptions fallback failed:", errFallback);
+          console.warn("action=filterOptions fallback notice:", errFallback);
+        }
+      }
+
+      // Step 2: Fallback to action=sync if filterOptions was not successful
+      if (!syncAttemptSuccess || !data) {
+        try {
+          const syncUrl = `${scriptBaseUrl}${separator}action=sync&_t=${Date.now()}`;
+          const res = await fetchWithFallback(syncUrl);
+          
+          if (res.ok) {
+            const tempJson = await res.json();
+            const isTempSuccess = tempJson && (tempJson.success || tempJson.ok);
+            if (isTempSuccess) {
+              data = tempJson;
+              syncAttemptSuccess = true;
+            }
+          }
+        } catch (errSync) {
+          console.warn("action=sync fetch notice:", errSync);
         }
       }
       
@@ -813,22 +1023,21 @@ export default function App() {
         // Rows can be returned as data.data (new sync) or data.rows (older sync)
         const fetchedRows = data.data || data.rows;
         if (fetchedRows && Array.isArray(fetchedRows) && fetchedRows.length > 0) {
+          localDataRef.current = fetchedRows;
           setLocalData(fetchedRows);
           
           // Asynchronously save to IndexedDB (handles up to gigabytes of data seamlessly)
           setIndexedDBData(fetchedRows).then(success => {
             if (success) {
               console.log("Successfully cached large dataset in IndexedDB");
-            } else {
-              console.warn("Failed to cache dataset in IndexedDB");
             }
           });
 
           // Standard localStorage for small datasets (and backwards compatibility), wrapped safely
           try {
             localStorage.setItem('examiner_local_data', JSON.stringify(fetchedRows));
-          } catch (storageErr) {
-            console.warn("Storage quota exceeded for localStorage (expected for datasets > 5MB). Preserving inside IndexedDB and memory.");
+          } catch {
+            // Expected for datasets > 5MB; IndexedDB and server cache handle it
           }
           
           const recordCount = fetchedRows.length;
@@ -856,36 +1065,41 @@ export default function App() {
           alert(`Successfully synchronized ${count.toLocaleString()} examiners! Saved to browser cache.`);
         }
       } else {
-        if (hasCache) {
+        if (hasCache || (localDataRef.current && localDataRef.current.length > 0)) {
           setConnectionStatus('connected');
           const now = Date.now();
           setLastSyncTime(now);
           localStorage.setItem('examiner_last_sync', String(now));
           if (forceManual) {
-            alert(`Live Database active (${localData.length.toLocaleString()} records). Remote Google Apps Script verified.`);
+            alert(`Live Database active (${localDataRef.current.length.toLocaleString()} records). Remote Google Apps Script verified.`);
           }
         } else {
-          throw new Error(data?.error || data?.message || "Remote Google Apps Script is unreachable. Check script deployment settings.");
+          const msg = data?.error || data?.message || "Remote Google Apps Script is unreachable. Check script deployment settings.";
+          setLastError(msg);
+          setConnectionStatus('error');
+          if (!isActuallySilent && forceManual) {
+            setIsErrorModalOpen(true);
+          }
         }
       }
 
     } catch (e: any) {
-      console.error("Connectivity check and Sync failed:", e);
-      let errMsg = e.message || String(e);
-      if (errMsg === "Failed to fetch" || e.name === "TypeError") {
+      console.warn("Connectivity check notice:", e?.message || String(e));
+      let errMsg = e?.message || String(e);
+      if (errMsg === "Failed to fetch" || e?.name === "TypeError") {
         errMsg = "Network Error (CORS or blocked request). Verify your script is deployed as Web App for 'Anyone'.";
       }
 
-      if (!hasCache) {
+      if (!hasCache && (!localDataRef.current || localDataRef.current.length === 0)) {
         setLastError(errMsg);
         setConnectionStatus('error');
-        if (!isActuallySilent) {
+        if (!isActuallySilent && forceManual) {
           setIsErrorModalOpen(true);
         }
       } else {
-        console.warn("Silent sync failed, utilizing offline cache:", errMsg);
+        setConnectionStatus('connected');
         if (forceManual) {
-          alert(`Could not sync with Google Sheets:\n${errMsg}\n\nUsing offline client cache with ${localData.length} records.`);
+          alert(`Could not sync with Google Sheets:\n${errMsg}\n\nUsing offline client cache with ${localDataRef.current.length} records.`);
         }
       }
     } finally {
@@ -901,6 +1115,7 @@ export default function App() {
       localStorage.removeItem('examiner_local_data');
       localStorage.removeItem('examiner_db_stats');
       localStorage.removeItem('examiner_last_sync');
+      localDataRef.current = [];
       setLocalData([]);
       setDbStats({ rowCount: null });
       setLastSyncTime(0);
@@ -924,7 +1139,10 @@ export default function App() {
       // 1. Try to load from high-capacity IndexedDB first (handles large datasets > 5MB)
       const idbData = await getIndexedDBData();
       if (idbData && idbData.length > 0) {
+        localDataRef.current = idbData;
         setLocalData(idbData);
+        setDbStats({ rowCount: idbData.length });
+        localStorage.setItem('examiner_db_stats', JSON.stringify({ rowCount: idbData.length }));
         setConnectionStatus('connected');
         // Instantly ready! Trigger a silent background sync to fetch any updates from Google Sheet
         checkConnection(undefined, false, true);
@@ -935,6 +1153,7 @@ export default function App() {
           if (cached) {
             const parsed = JSON.parse(cached);
             if (Array.isArray(parsed) && parsed.length > 0) {
+              localDataRef.current = parsed;
               setLocalData(parsed);
               setConnectionStatus('connected');
               checkConnection(undefined, false, true);
@@ -950,7 +1169,7 @@ export default function App() {
           setConnectionStatus('connected');
           checkConnection(undefined, false, true);
         } else {
-          // No cache exists at all (first time opening) - perform a normal foreground load
+          // No cache exists at all (first time opening) - perform a foreground load (served instantly by /api/sync)
           checkConnection();
         }
       }
@@ -1021,151 +1240,117 @@ export default function App() {
     checkConnection(DEFAULT_SCRIPT_URL);
   };
 
+  // Auto-resolve any pending/unmatched Entry rows once localData finishes loading
+  useEffect(() => {
+    if (localData.length === 0) return;
+    setRows(prev => {
+      let changed = false;
+      const next = prev.map(r => {
+        if (r.inputValue.trim() && !r.data && r.status !== 'loading') {
+          const matched = findRowByQuery(r.inputValue);
+          if (matched) {
+            changed = true;
+            return { ...r, status: 'found' as RowStatus, data: mapRawRowToExaminer(matched) };
+          }
+        }
+        return r;
+      });
+      return changed ? next : prev;
+    });
+  }, [searchIndex]);
+
   const handlePaste = (e: React.ClipboardEvent, startRowId: string) => {
     const pastedText = e.clipboardData.getData('text');
-    const lines = pastedText.split(/[\n\r,]+/).map(l => l.trim()).filter(Boolean);
+    const lines = pastedText.split(/[\n\r,;\t]+/).map(l => l.trim()).filter(Boolean);
     
-    if (lines.length <= 1) return;
+    if (lines.length === 0) return;
     
     e.preventDefault();
     const startIndex = rows.findIndex(r => r.id === startRowId);
     if (startIndex === -1) return;
 
-    // Fill current rows
     const updatedRows = [...rows];
+    const neededLength = startIndex + lines.length;
+    while (updatedRows.length < neededLength) {
+      updatedRows.push({
+        id: crypto.randomUUID(),
+        inputValue: '',
+        status: 'idle' as RowStatus,
+        data: null
+      });
+    }
+
+    const remoteLookups: { id: string; query: string }[] = [];
+    const hasLocal = localDataRef.current.length > 0;
+
     lines.forEach((line, i) => {
       const targetIdx = startIndex + i;
-      if (targetIdx < updatedRows.length) {
-        updatedRows[targetIdx] = {
-          ...updatedRows[targetIdx],
-          inputValue: line,
-          status: 'idle',
-          data: null
-        };
-        // Trigger search immediately
-        executeSearch(updatedRows[targetIdx].id, line);
-      }
-    });
-    setRows(updatedRows);
-  };
+      const rowId = updatedRows[targetIdx].id;
 
-  const handleRowInput = (id: string, val: string) => {
-    setRows(prev => prev.map(r => r.id === id ? { ...r, inputValue: val, status: 'idle', data: null } : r));
-    
-    // Calculate autocomplete suggestions
-    if (val.trim().length >= 2 && localData.length > 0) {
-      const q = val.toLowerCase().trim();
-      const matches: typeof rowSuggestions = [];
-      for (let i = 0; i < localData.length; i++) {
-        const row = localData[i];
-        const name = String(row[1] || '').trim();
-        const tpin = String(row[3] || '').trim();
-        const mobile = String(row[9] || '').trim().replace(/\.0$/, '');
-        const altMobile = String(row[10] || '').trim().replace(/\.0$/, '');
-        
-        if (
-          name.toLowerCase().includes(q) ||
-          tpin.toLowerCase().includes(q) ||
-          mobile.includes(q) ||
-          altMobile.includes(q)
-        ) {
-          matches.push({ name, tpin, mobile: padMobile(row[9]), raw: row });
-          if (matches.length >= 6) break;
-        }
-      }
-      setRowSuggestions(matches);
-      setFocusedRowId(id);
-    } else {
-      setRowSuggestions([]);
-      setFocusedRowId(null);
-    }
-  };
-
-  const executeSearch = async (id: string, query: string) => {
-    if (!query.trim()) return;
-    setRows(prev => prev.map(r => r.id === id ? { ...r, status: 'loading', data: null, inputValue: query } : r));
-    
-    try {
-      // 1. Local Search (Instant)
-      if (localData.length > 0) {
-        const q = norm(query);
-        // Correct Mapping indices: 0: SL, 1: Name, 3: T-PIN, 9: Mobile, 10: Alternate, 11: Nagad
-        let rowData = localData.find(r => 
-          norm(r[3]) === q || 
-          norm(r[9]) === q || 
-          norm(r[10]) === q || 
-          norm(r[11]) === q ||
-          norm(r[0]) === q
-        );
-
-        if (!rowData && q.length >= 2) {
-          rowData = localData.find(r => 
-            norm(r[1]).includes(q) || 
-            norm(r[3]).includes(q)
-          );
-        }
-
-        if (rowData) {
-          const r = rowData;
-          const curThresholds = thresholds || THRESHOLDS;
-
-          const extractNum = (v: any) => {
-            const m = String(v || '').match(/\d+/);
-            return m ? Number(m[0]) : 0;
+      if (hasLocal) {
+        const matched = findRowByQuery(line);
+        if (matched) {
+          updatedRows[targetIdx] = {
+            ...updatedRows[targetIdx],
+            inputValue: line,
+            status: 'found',
+            data: mapRawRowToExaminer(matched)
           };
-
-          const parseRemark = (raw: string, rmNum: number) => {
-            const show = (rmNum >= 4) || (raw.length > 0 && rmNum > 0);
-            if (!show || !raw) return { count: rmNum, show: false, body: '', byLine: '', dateLine: '' };
-            return { count: rmNum, show: true, body: raw, byLine: '', dateLine: '' };
-          };
-
-          const examiner: Examiner = {
-            sl: String(r[0] || '').trim(),
-            name: String(r[1] || '').trim(), // Usually Nick Name/Display Name
-            tpin: String(r[3] || '').trim(),
-            inst: String(r[4] || '').trim(),
-            dept: String(r[5] || '').trim(),
-            batch: String(r[6] || '').trim(),
-            rm: String(r[7] || '').trim(),
-            mobile: padMobile(r[9]),
-            alternate: padMobile(r[10]),
-            nagad: padMobile(r[11]),
-            hscGpa: String(r[31] || '').trim(),
-            homeDistrict: String(r[60] || '').trim(),
-            email: String(r[22] || '').trim(),
-            hscBoard: String(r[30] || '').trim(),
-            subjectsChoice: [r[34], r[35], r[36], r[37], r[38]].filter(Boolean).join(', '),
-            runningProgram: String(r[16] || '').trim(),
-            english: parseScore(r[61], curThresholds.english || THRESHOLDS.english),
-            bangla: parseScore(r[64], curThresholds.bangla || THRESHOLDS.bangla),
-            physics: parseScore(r[67], curThresholds.physics || THRESHOLDS.physics), 
-            chemistry: parseScore(r[70], curThresholds.chemistry || THRESHOLDS.chemistry),
-            math: parseScore(r[73], curThresholds.math || THRESHOLDS.math),
-            biology: parseScore(r[76], curThresholds.biology || THRESHOLDS.biology),
-            ict: parseScore(r[79], curThresholds.ict || THRESHOLDS.ict),
-            training: String(r[82] || '').trim(),
-            trainingDate: String(r[83] || '').trim(),
-            campus: String(r[88] || '').trim(),
-            remarkedBy: String(r[8] || '').trim(),
-            remark: parseRemark(String(r[92] || ''), extractNum(r[7]))
-          };
-
-          setRows(prev => prev.map(row => row.id === id ? { ...row, status: 'found', data: examiner } : row));
           return;
         }
       }
 
-      // 2. API Fallback
-      const res = await lookupExaminer(query);
-      if (res.success && res.found && res.data) {
-        // Map trainDate from API to trainingDate (ensure compatibility)
+      updatedRows[targetIdx] = {
+        ...updatedRows[targetIdx],
+        inputValue: line,
+        status: 'loading',
+        data: null
+      };
+      remoteLookups.push({ id: rowId, query: line });
+    });
+
+    setRows(updatedRows);
+
+    // Run API fallback only for entries not resolved locally
+    remoteLookups.forEach(({ id, query }) => {
+      executeSearch(id, query);
+    });
+  };
+
+  const handleRowInput = (id: string, val: string) => {
+    setRows(prev => prev.map(r => r.id === id ? { ...r, inputValue: val, status: 'idle', data: null } : r));
+    setRowSuggestions([]);
+    setFocusedRowId(null);
+  };
+
+  const executeSearch = async (id: string, query: string) => {
+    const cleanQuery = query.trim();
+    if (!cleanQuery) return;
+
+    // 1. Instant local search using O(1) priority index (T-Pin -> Mobile 1 -> Alternate -> Nagad)
+    if (localDataRef.current.length > 0) {
+      const rowData = findRowByQuery(cleanQuery);
+      if (rowData) {
+        const examiner = mapRawRowToExaminer(rowData);
+        setRows(prev => prev.map(row => row.id === id ? { ...row, inputValue: query, status: 'found', data: examiner } : row));
+        return;
+      }
+    }
+
+    setRows(prev => prev.map(r => r.id === id ? { ...r, status: 'loading', data: null, inputValue: query } : r));
+    
+    try {
+      // 2. API Fallback (/api/lookup server cache -> Google Apps Script)
+      const res = await lookupExaminer(cleanQuery);
+      if (res.success && res.found && res.rawRow) {
+        const examiner = mapRawRowToExaminer(res.rawRow);
+        setRows(prev => prev.map(r => r.id === id ? { ...r, status: 'found', data: examiner } : r));
+      } else if (res.success && res.found && res.data) {
         const mappedData = {
           ...res.data,
           trainingDate: (res.data as any).trainDate || (res.data as any).trainingDate || ''
         } as Examiner;
 
-        // Re-apply score thresholds logic in frontend to handle multi-scores like "53/67"
         const curThresholds = thresholds || THRESHOLDS;
         const getS = (obj: any) => (typeof obj === 'object' && obj !== null) ? obj.score : obj;
         
@@ -1189,22 +1374,26 @@ export default function App() {
 
   const handleRowKeyDown = (e: KeyboardEvent<HTMLInputElement>, row: RowData) => {
     if (e.key === 'Enter') {
+      e.preventDefault();
       executeSearch(row.id, row.inputValue);
     }
   };
 
   const handleGlobalSearch = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && globalSearch.trim()) {
+      const q = globalSearch.trim();
       const emptyRow = rows.find(r => !r.inputValue.trim() && !r.data);
       if (emptyRow) {
-         executeSearch(emptyRow.id, globalSearch);
+         executeSearch(emptyRow.id, q);
       } else {
          const newId = crypto.randomUUID();
-         const newRow: RowData = { id: newId, inputValue: globalSearch, status: 'loading', data: null };
+         const newRow: RowData = { id: newId, inputValue: q, status: 'loading', data: null };
          setRows(prev => [...prev, newRow]);
-         executeSearch(newId, globalSearch);
+         executeSearch(newId, q);
       }
       setGlobalSearch('');
+      setGlobalSuggestions([]);
+      setShowGlobalSuggestions(false);
     }
   };
 
@@ -1285,6 +1474,135 @@ export default function App() {
       }
 
       XLSX.writeFile(workbook, `Examiner_Results_${new Date().toLocaleDateString()}.xlsx`);
+    } catch (err) {
+      console.error("Export failed:", err);
+      alert("Failed to export Excel file.");
+    }
+  };
+
+  const exportPassingToExcel = () => {
+    const foundExaminers = rows.filter(r => r.status === 'found' && r.data).map(r => r.data!);
+    const sourceExaminers = foundExaminers.length > 0 ? foundExaminers : localData.map(r => {
+      const curThresholds = thresholds || THRESHOLDS;
+      const extractNum = (v: any) => {
+        const m = String(v || '').match(/\d+/);
+        return m ? Number(m[0]) : 0;
+      };
+      const parseRemark = (raw: string, rmNum: number) => {
+        const show = (rmNum >= 4) || (raw.length > 0 && rmNum > 0);
+        if (!show || !raw) return { count: rmNum, show: false, body: '', byLine: '', dateLine: '' };
+        return { count: rmNum, show: true, body: raw, byLine: '', dateLine: '' };
+      };
+      return {
+        sl: String(r[0] || '').trim(),
+        name: String(r[1] || '').trim(),
+        tpin: String(r[3] || '').trim(),
+        inst: String(r[4] || '').trim(),
+        dept: String(r[5] || '').trim(),
+        batch: String(r[6] || '').trim(),
+        rm: String(r[7] || '').trim(),
+        mobile: padMobile(r[9]),
+        alternate: padMobile(r[10]),
+        nagad: padMobile(r[11]),
+        hscGpa: String(r[31] || '').trim(),
+        homeDistrict: String(r[60] || '').trim(),
+        email: String(r[22] || '').trim(),
+        hscBoard: String(r[30] || '').trim(),
+        subjectsChoice: [r[34], r[35], r[36], r[37], r[38]].filter(Boolean).join(', '),
+        runningProgram: String(r[16] || '').trim(),
+        english: parseScore(r[61], curThresholds.english || THRESHOLDS.english),
+        bangla: parseScore(r[64], curThresholds.bangla || THRESHOLDS.bangla),
+        physics: parseScore(r[67], curThresholds.physics || THRESHOLDS.physics), 
+        chemistry: parseScore(r[70], curThresholds.chemistry || THRESHOLDS.chemistry),
+        math: parseScore(r[73], curThresholds.math || THRESHOLDS.math),
+        biology: parseScore(r[76], curThresholds.biology || THRESHOLDS.biology),
+        ict: parseScore(r[79], curThresholds.ict || THRESHOLDS.ict),
+        training: String(r[82] || '').trim(),
+        trainingDate: String(r[83] || '').trim(),
+        campus: String(r[88] || '').trim(),
+        remarkedBy: String(r[8] || '').trim(),
+        remark: parseRemark(String(r[92] || ''), extractNum(r[7]))
+      } as Examiner;
+    });
+
+    if (sourceExaminers.length === 0) {
+      alert("Please search or load examiner data first before exporting Excel.");
+      return;
+    }
+
+    const subList = [
+      { key: 'english', name: 'English' },
+      { key: 'bangla', name: 'Bangla' },
+      { key: 'physics', name: 'Physics' },
+      { key: 'chemistry', name: 'Chemistry' },
+      { key: 'math', name: 'Math' },
+      { key: 'biology', name: 'Biology' },
+      { key: 'ict', name: 'ICT' },
+    ];
+
+    const selectedOrgList = Object.entries(exportOrgs)
+      .filter(([_, val]) => val)
+      .map(([key]) => key);
+
+    const activeOrgs = selectedOrgList.length > 0 ? selectedOrgList.join(', ') : '';
+    const activityStr = exportActivity ? 'Script Evaluation' : '';
+
+    const hasAnySubjectChecked = Object.values(exportSubjects).some(v => v);
+
+    const exportRows: any[] = [];
+    let slCounter = 1;
+
+    sourceExaminers.forEach(ex => {
+      const passingSubNames: string[] = [];
+      subList.forEach(sub => {
+        if (hasAnySubjectChecked && !exportSubjects[sub.key as keyof typeof exportSubjects]) return;
+        const st = ex[sub.key as keyof Examiner] as SubjectStats;
+        if (st && st.allowed) {
+          passingSubNames.push(sub.name);
+        }
+      });
+
+      if (passingSubNames.length > 0) {
+        exportRows.push({
+          'SL': slCounter++,
+          'Pin': ex.tpin,
+          'Subject Name': passingSubNames.join(', '),
+          'Organization': activeOrgs,
+          'Activity Priority': activityStr
+        });
+      }
+    });
+
+    if (exportRows.length === 0) {
+      alert("No passing examiners found to export for the selected subjects.");
+      return;
+    }
+
+    try {
+      const worksheet = XLSX.utils.json_to_sheet(exportRows);
+      const workbook = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(workbook, worksheet, "Examiner Assignment");
+      
+      worksheet["!cols"] = [
+        { wch: 6 },  // SL
+        { wch: 12 }, // Pin
+        { wch: 18 }, // Subject Name
+        { wch: 30 }, // Organization
+        { wch: 20 }, // Activity Priority
+      ];
+
+      const wbout = XLSX.write(workbook, { bookType: 'xlsx', type: 'array' });
+      const blob = new Blob([wbout], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `Examiner_Assignment_${new Date().toISOString().slice(0, 10)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 100);
     } catch (err) {
       console.error("Export failed:", err);
       alert("Failed to export Excel file.");
@@ -1592,7 +1910,7 @@ export default function App() {
               title="Refresh local database"
             >
               <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-              {isSyncing ? 'Syncing...' : 'Sync Database'}
+              {isSyncing ? 'Syncing...' : 'Sync'}
             </button>
             <button 
               onClick={() => setIsColModalOpen(true)}
@@ -1600,6 +1918,14 @@ export default function App() {
             >
               <LayoutGrid className="w-4 h-4" />
               Columns
+            </button>
+            <button 
+              onClick={() => setIsCopyModalOpen(true)}
+              className="flex items-center gap-2 bg-white border border-slate-200 shadow-sm text-emerald-600 px-3 py-1.5 rounded-xl text-sm font-semibold hover:bg-emerald-50 hover:text-emerald-700 transition-all hover:shadow cursor-pointer"
+              title="Copy passing T-Pins"
+            >
+              <Copy className="w-4 h-4" />
+              Copy
             </button>
             <button 
               onClick={() => setShowStatsDashboard(!showStatsDashboard)}
@@ -1731,6 +2057,11 @@ export default function App() {
                              onKeyDown={(e) => handleRowKeyDown(e, row)}
                              onPaste={(e) => handlePaste(e, row.id)}
                              onFocus={() => setActiveRowId(row.id)}
+                             onBlur={() => {
+                               if (row.inputValue.trim() && row.status === 'idle') {
+                                 executeSearch(row.id, row.inputValue);
+                               }
+                             }}
                              placeholder="TPIN or Mobile"
                              className={`w-full text-[13px] rounded px-3 py-1 pr-8 focus:outline-none transition-all font-medium border
                                ${row.status === 'idle' ? 'bg-white border-slate-300 text-slate-800 focus:border-indigo-400 focus:ring-1 focus:ring-indigo-400' : ''}
@@ -1742,7 +2073,11 @@ export default function App() {
                           />
                           <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
                             {row.inputValue && row.status === 'idle' && (
-                              <button onClick={() => executeSearch(row.id, row.inputValue)} className="p-1 text-slate-400 hover:text-indigo-600 transition-colors">
+                              <button
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => executeSearch(row.id, row.inputValue)}
+                                className="p-1 text-slate-400 hover:text-indigo-600 transition-colors"
+                              >
                                 <Search className="w-3.5 h-3.5" />
                               </button>
                             )}
@@ -1753,6 +2088,7 @@ export default function App() {
                         </div>
                         {row.inputValue && (
                            <button 
+                             onMouseDown={(e) => e.preventDefault()}
                              onClick={() => handleRowInput(row.id, '')}
                              className="p-1 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded bg-white border border-slate-200"
                              title="Clear Row"
@@ -2546,6 +2882,159 @@ export default function App() {
                 className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold px-5 py-2 rounded-xl text-xs transition-colors cursor-pointer"
               >
                 Close Explorer
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Copy Passing T-Pins Modal */}
+      {isCopyModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md z-[80] flex justify-center items-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden border border-slate-100 flex flex-col max-h-[85vh] animate-in zoom-in-95 duration-200">
+            {/* Header */}
+            <div className="bg-emerald-600 p-5 text-white flex justify-between items-center shrink-0">
+              <div className="flex items-center gap-2.5">
+                <Copy className="w-5 h-5 text-emerald-200" />
+                <h3 className="text-lg font-black leading-tight">Copy Passing T-Pins</h3>
+              </div>
+              <button 
+                onClick={() => setIsCopyModalOpen(false)}
+                className="text-emerald-200 hover:text-white p-1 rounded-full hover:bg-white/10 transition-colors"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 bg-emerald-50/60 border-b border-emerald-100/50 text-xs text-emerald-900 font-bold shrink-0">
+              You can copy T-Pins only for subjects with Green (Passing) status.
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-4">
+              {/* Subject copy rows */}
+              {(() => {
+                const foundExaminers = rows.filter(r => r.status === 'found' && r.data).map(r => r.data!);
+                if (foundExaminers.length === 0) {
+                  return (
+                    <div className="text-center py-8 text-slate-500 font-bold text-xs">
+                      No examiner data searched in table. Please search or load data first to view and copy T-Pins.
+                    </div>
+                  );
+                }
+
+                const subList = [
+                  { key: 'english', name: 'Eng' },
+                  { key: 'bangla', name: 'Ban' },
+                  { key: 'physics', name: 'Phy' },
+                  { key: 'chemistry', name: 'Che' },
+                  { key: 'math', name: 'Math' },
+                  { key: 'biology', name: 'Bio' },
+                  { key: 'ict', name: 'ICT' },
+                ];
+
+                const results = subList.map(sub => {
+                  const passing = foundExaminers.filter(ex => {
+                    const st = ex[sub.key as keyof Examiner] as SubjectStats;
+                    return st && st.allowed;
+                  });
+
+                  if (passing.length === 0) return null;
+
+                  const isChecked = exportSubjects[sub.key as keyof typeof exportSubjects];
+
+                  return (
+                    <div key={sub.key} className="flex items-center justify-between p-3 bg-slate-50 rounded-2xl border border-slate-200/80">
+                      <label className="flex items-center gap-2.5 cursor-pointer flex-1">
+                        <input 
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => setExportSubjects(prev => ({ ...prev, [sub.key]: !prev[sub.key as keyof typeof exportSubjects] }))}
+                          className="w-4 h-4 rounded text-emerald-600 border-slate-300 focus:ring-emerald-500"
+                        />
+                        <span className="font-bold text-slate-700 text-sm">| {sub.name} |</span>
+                        <span className="bg-emerald-100 text-emerald-800 text-xs font-black px-2 py-0.5 rounded-full">{passing.length}</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const tpins = passing.map(ex => ex.tpin).filter(Boolean);
+                          navigator.clipboard.writeText(tpins.join(', '));
+                          alert(`Copied ${tpins.length} T-Pins for ${sub.name}!`);
+                        }}
+                        className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3.5 py-1.5 rounded-xl text-xs transition-colors cursor-pointer shadow-sm active:scale-95"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Copy T-pin
+                      </button>
+                    </div>
+                  );
+                });
+
+                const hasPassing = results.some(r => r !== null);
+
+                if (!hasPassing) {
+                  return (
+                    <div className="text-center py-6 text-slate-500 font-bold text-xs">
+                      No Green (Passing) marks found in any subject for searched examiners.
+                    </div>
+                  );
+                }
+
+                return results;
+              })()}
+
+              {/* Organization filter card */}
+              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-2.5">
+                <span className="text-xs font-bold text-slate-500 uppercase tracking-wider block">🏛️ Organization</span>
+                <div className="flex flex-wrap gap-4 pt-1">
+                  {(['UDVASH', 'UNMESH', 'ONLINE CARE'] as const).map(org => (
+                    <label key={org} className="flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
+                      <input 
+                        type="checkbox" 
+                        checked={exportOrgs[org]} 
+                        onChange={() => setExportOrgs(prev => ({ ...prev, [org]: !prev[org] }))}
+                        className="w-4 h-4 rounded text-emerald-600 border-slate-300 focus:ring-emerald-500" 
+                      />
+                      {org}
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              {/* Activity Priority card */}
+              <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200/80 space-y-2.5">
+                <span className="text-xs font-bold text-slate-500 uppercase tracking-wider block">⭐ Activity Priority</span>
+                <div className="pt-1">
+                  <label className="flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
+                    <input 
+                      type="checkbox" 
+                      checked={exportActivity} 
+                      onChange={() => setExportActivity(!exportActivity)}
+                      className="w-4 h-4 rounded text-emerald-600 border-slate-300 focus:ring-emerald-500" 
+                    />
+                    Script Evaluation
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="p-4 bg-slate-50 border-t border-slate-100 flex justify-between items-center shrink-0">
+              <button
+                type="button"
+                onClick={exportPassingToExcel}
+                className="bg-blue-600 hover:bg-blue-700 text-white font-bold px-4 py-2 rounded-xl text-xs transition-colors shadow-sm cursor-pointer flex items-center gap-1.5"
+                title="Export Excel in exact format: SL, Pin, Subject Name, Organization, Activity Priority"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export Excel
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsCopyModalOpen(false)}
+                className="bg-slate-600 hover:bg-slate-700 text-white font-bold px-5 py-2 rounded-xl text-xs transition-colors cursor-pointer"
+              >
+                Close
               </button>
             </div>
           </div>
